@@ -1,52 +1,33 @@
 # mofstore-bof
 
-**Store and retrieve arbitrary binary files inside the WMI CIM repository (`OBJECTS.DATA`) — as a self-contained x64 BOF.**
+**Turn the WMI CIM repository (`OBJECTS.DATA`) into a binary database and self-healing persistence layer — as a pure-C, CoffeeLdr-ready BOF.**
 
-Instead of dropping a payload/config/tool to disk as `C:\Users\Public\evil.dll` (or keeping a named pipe / registry key that everyone already hunts), `mofstore` compiles a tiny custom CIM class instance whose `Data` field holds your base64 payload inside the Windows Management Instrumentation repository — the same Esent-backed `OBJECTS.DATA` database Windows itself uses every second.
+Born from the DEF CON 34 post-exploitation research wave — most notably **Steven Flores (SpecterOps), *"A Provider for the MOFia: Distributed Post-Ex Capabilities"* (DEF CON 34 Main Track, 2026)** — `mofstore-bof` explores a simple idea that goes way beyond classic WMI lateral movement:
 
-- **Store** uses Microsoft's own signed `mofcomp.exe` to compile a temporary `.mof`, then **deletes the `.mof` immediately**. The bytes persist inside `OBJECTS.DATA`, not in the file.
-- **No `#PRAGMA AUTORECOVER` on purpose**: a deleted `.mof` path is *not* registered in WMI's autorecover list (no pointing finger at a non-existent file on disk).
-- **Read / List / Clean** are **pure C COM (`IWbemLocator` / `IWbemServices`)**: **no PowerShell, no `mofcomp`, no child process spawned at all** during retrieval or cleanup.
-- **Integrity-verified**: every record carries its raw byte size and SHA-256. The Maelstrom wrapper verifies both on read and refuses to write corrupted data.
-- **CoffeeLdr friendly**: uses only `BeaconData*` + `BeaconPrintf` and `DLL$Func` imports — no CRT, no `_chkstk_ms`, clean `bof_audit.py` audit (28 imports, ~10 KB object).
+> The Windows Management Instrumentation repository is an Esent-backed, service-protected, indexed database already running as `SYSTEM` on every Windows box. Why drop a payload file to disk when you can store the binary *inside* `OBJECTS.DATA` as a custom CIM instance and use native WMI event subscriptions to resurrect and execute it on demand?
 
 ---
 
-## Why this is neat
+## Why this is top-tier post-ex engineering — not a basic hack
 
-Operator tradecraft usually treats WMI as a remote-exec transport (`Win32_Process.Create`) or an event subscription trigger. `mofstore` treats the CIM repository itself as a **key/value database already present and writable on every Windows host**:
+Most public "WMI tricks" stop at `Win32_Process.Create` or a textbook Run key. `mofstore-bof` is engineered to a much higher bar:
 
-```
-Operator machine                         Target Windows host
-────────────────                         ───────────────────
-mofstore store k1 --file payload.dll
-  raw = read(payload.dll)
-  sha = SHA256(raw)
-  b64 = base64(raw)        ── BOF args ──>  1. C COM: delete stale instance with Id="k1"
-                                            2. Write %TEMP%\ms_rec_<rand>.mof
-                                               (base64 string -> zero MOF escaping issues)
-                                            3. CreateProcess(mofcomp.exe -N:root\cimv2
-                                               -class:forceupdate "<mof>") hidden
-                                            4. DeleteFile(<mof>)  <-- .mof gone in <1s
-                                            Data now lives in OBJECTS.DATA
-
-mofstore read k1 --out back.dll
-                           <── MOFCHUNK ──  Pure C COM WQL query on IWbemServices
-                                             (zero PowerShell, zero child processes)
-  b64decode -> verify size & SHA-256 -> write back.dll
-```
-
-Because payloads are stored **base64-encoded inside a MOF string literal**, raw bytes (including NULs, quotes, backslashes, `.sys` PE headers, certificates) never collide with MOF syntax.
-
-Chunked retrieval (`MOFCHUNK <idx>\t<900 bytes>`) plus an explicit `MOFEND <count>` trailer prevents `BeaconPrintf` per-call buffer caps from silently truncating large strings, and lets the Python wrapper reassemble chunks even when C2 delivers them as separate callback outputs.
+1. **True repository-resident binary storage (not loose files).** Payloads live base64-encoded in a custom CIM class instance (`Data`, `Sha256`, `Size`, key `Id`) inside `OBJECTS.DATA`. The temporary `.mof` file compiled by `mofcomp.exe` is **deleted immediately after compilation (<1 s)** and deliberately omits `#PRAGMA AUTORECOVER` — so a deleted file path is **never written to WMI's autorecover registry list**. No dangling `.mof` artifacts, no stale autorecover entries pointing at non-existent files.
+2. **Pure C COM on the data plane — zero PowerShell, zero `wmic.exe`.** `read`, `list`, `clean` and subscription `status` talk straight to `IWbemLocator` / `IWbemServices` through **C vtable calls** (`CoCreateInstance` -> `ConnectServer` -> `ExecQuery` / `DeleteInstance` / `DeleteClass`). No PowerShell process spawn, no `System.Management` automation overhead, no AMSI script scan on the C2 task line.
+3. **Inline MOF compilation over C2 without uploads.** Beyond storing records, the BOF compiles **arbitrary inline MOF delivered as base64 inside BOF arguments** (`cmd=5`, e.g. permanent `__EventFilter` / `CommandLineEventConsumer` / `__FilterToConsumerBinding` subscriptions in `root\subscription`) via hidden `mofcomp` with piped stdout/stderr — **no `upload` of `.mof` files, no PowerShell `-enc` blobs in your C2 history, and immediate temp-file deletion**. Cleanup is equally surgical: `cmd=6` deletes specific instances by WQL through `DeleteInstance`, never touching system class definitions.
+4. **Binary-safe by construction.** Raw bytes — including NULs, PE headers, certificates, DLLs and quotes — never get embedded raw into MOF syntax. Base64 string literals sidestep every MOF escape edge case. MOF-side strings are escaped deterministically (`\\` and `\"`), and class/key identifiers are strictly validated before touching MOF or WQL.
+5. **Engineered for CoffeeLdr reality (no truncation, no CRT, clean audit).**
+   - Uses only `BeaconData*` + `BeaconPrintf` and `DLL$Func` imports (`KERNEL32`, `OLE32`, `OLEAUT32`). Zero CRT, zero `_chkstk_ms`, zero `.bss` surprises — passes Maelstrom's `bof_audit.py` cleanly.
+   - Large payloads are returned in **numbered ≤900-byte `MOFCHUNK` lines** with a `MOFMETA` header (size + SHA-256) and `MOFEND <count>` trailer. The Python wrapper reassembles chunks **by index** (works even when C2 delivers 70+ separate callback `Output` fields out of band) and **verifies SHA-256 and byte length before writing to disk**.
+6. **Self-healing persistence without race conditions.** When combined with a permanent WMI event subscription (`downdate persist --method mof`), killing the payload process **and** deleting its EXE from disk still brings it back from `OBJECTS.DATA` — and a **named mutex critical section** prevents two near-simultaneous timer events from spawning duplicate processes (a real race condition we observed and fixed during live testing).
 
 ---
 
 ## Repository layout
 
 ```
-src/mofstore.c        Pure C BOF source (x64, CoffeeLdr / Beacon API)
-dist/mofstore.x64.o   Prebuilt BOF object (built with MinGW-w64, audited)
+src/mofstore.c        Pure C BOF source (x64, CoffeeLdr / Beacon API, C COM + inline MOF compiler)
+dist/mofstore.x64.o   Prebuilt BOF object (built with MinGW-w64, audited, ~13 KB)
 mofstore.py           Maelstrom script wrapper (RegisterCommand / RegisterModule, CTX-aware)
 tools/pack_args.py    Standalone argument packer for raw inline-execute / coff_runner testing
 Makefile              `make` builds dist/mofstore.x64.o
@@ -59,12 +40,32 @@ Makefile              `make` builds dist/mofstore.x64.o
 make
 ```
 
-Verification of imports after build:
+Check imports:
 
 ```bash
 nm -u dist/mofstore.x64.o
 # -> only __imp_Beacon* and __imp_DLL$Func (KERNEL32, OLE32, OLEAUT32). Zero CRT symbols.
 ```
+
+---
+
+## BOF command modes (`go()` argument order)
+
+Every invocation packs 8 fields:
+`int cmd`, `int flags`, `str ns`, `str cls`, `str key`, `str data_b64`, `str sha256_hex`, `int size_bytes`
+(with `<L inner_len>` prefix, strings as `<L len+1>` + UTF-8 + NUL).
+
+| `cmd` | Mode | What it does | Child process |
+|---|---|---|---|
+| 1 | `STORE` | Writes custom CIM class + instance (`Id=key`, base64 `Data`, `Sha256`, `Size`) into `ns` via temp `.mof` -> `mofcomp`, deletes temp `.mof` immediately. Overwrites same key idempotently. | `mofcomp.exe` (hidden, ~1s) |
+| 2 | `READ` | Pure C COM WQL read of `key` -> emits `MOFMETA`, numbered `MOFCHUNK` lines, `MOFEND`. | **None** |
+| 3 | `LIST` | Pure C COM lists `Id` keys stored in `cls`. | **None** |
+| 4 | `CLEAN` | Pure C COM `DeleteInstance` for `key` (or all instances + class when `flags & 1`). | **None** |
+| 5 | `MOFCOMPILE_B64` | Decodes base64 `.mof` text from `data_b64`, compiles into `ns` (e.g. `root\subscription`) via hidden `mofcomp`, deletes temp `.mof` immediately. No AUTORECOVER. | `mofcomp.exe` (hidden, ~1s) |
+| 6 | `DELETE_WQL_B64` | Decodes base64 WQL `SELECT __PATH ...` from `data_b64` and runs `IWbemServices::DeleteInstance` on each row in `ns` (never drops class definitions). | **None** |
+| 7 | `SUB_STATUS` | Pure C COM check if `__EventFilter` and `CommandLineEventConsumer` named `key` exist in `root\subscription` (`SUBSTATUS` line). | **None** |
+
+---
 
 ## Usage — Maelstrom
 
@@ -72,108 +73,141 @@ Load the script into Maelstrom's script engine:
 
 ```bash
 python3 tools/mop.py script load /path/to/mofstore-bof/mofstore.py
-# or use `mofstore.py` via the GUI / API script loader
 ```
 
-Commands on a target session (x64, requires rights to create classes in the target namespace — typically admin/SYSTEM for `root\cimv2`):
+Then on an x64 target session (requires rights to create classes/instances in the target namespace — typically admin/SYSTEM for `root\cimv2`):
 
 ```
 mofstore help
 
-# Store from a local file on the operator machine:
-mofstore store payload1 --file ./beacon_x64.dll
-
-# Store short text or raw base64:
-mofstore store note1 --text "second-stage config goes here"
-
-# List keys stored in the class:
+# Binary storage inside the WMI repository:
+mofstore store payload1 --file ./implant.dll
+mofstore store note1 --text "stage config"
 mofstore list
-
-# Read back and verify SHA-256 + size, saving binary to local disk:
 mofstore read payload1 --out ./recovered.dll
-
-# Delete a single instance (class and other keys remain):
 mofstore clean payload1
-
-# Delete ALL instances AND the CIM class itself (full cleanup):
 mofstore clean --all
+
+# Inline MOF subscription deployment & WQL instance cleanup (for persistence / custom providers):
+mofstore mofcompile --file ./subscription.mof --ns root\subscription
+mofstore deletewql 'SELECT __PATH FROM __EventFilter WHERE Name = "MyFilter"' --ns root\subscription
+mofstore deletewql 'SELECT __PATH FROM __FilterToConsumerBinding WHERE Filter = '\''__EventFilter.Name="MyFilter"'\''' --ns root\subscription
+mofstore deletewql 'SELECT __PATH FROM CommandLineEventConsumer WHERE Name = "MyFilter"' --ns root\subscription
 ```
 
-Default namespace and class (both overridable with `--ns` / `--cls`):
+Defaults:
 - Namespace: `root\cimv2`
-- Class: `CIM_VaultRecord` (or any `[A-Za-z_][A-Za-z0-9_]*` name — avoid built-in `Win32_*` names)
-- Keys (`<key>`): 1–128 printable ASCII characters, excluding `'` `"` and `\`.
+- Class: `CIM_VaultRecord` (override with `--cls` — always use a dedicated custom class name, never touch built-in `Win32_*` classes)
+- Keys (`<key>`): 1–128 printable ASCII chars excluding `'`, `"` and `\`.
+
+### Persistence with resurrection — `downdate persist --method mof`
+
+Our Maelstrom `downdate` module (`modules/downdate/downdate.py`, also shipped in the `downtime` repo layout) integrates `mofstore.x64.o` directly into **`downdate persist --method mof`**, pairing `mofstore` CIM storage with a permanent WMI event subscription:
+
+```
+# Install (uses mofstore.x64.o found in downdate/ObjectFiles/ or mofstore-bof/dist/):
+downdate persist --method mof --file ./implant.exe --name WinModHost --interval 60
+
+# Inspect subscription + stored blob size/SHA-256 (pure C COM, no PowerShell):
+downdate persist --method mof status --name WinModHost
+
+# Full removal: deletes binding/filter/consumer via WQL DeleteInstance, removes CIM blob & class, removes dropped EXE:
+downdate persist --method mof clean --name WinModHost --clean-cls --remove-drop --drop-path 'C:\ProgramData\WinModHost.exe'
+
+# Preview plan without writing anything:
+downdate persist --method mof --file ./implant.exe --name WinModHost --dry-run
+```
+
+What happens under the hood:
+1. The payload binary is embedded into `OBJECTS.DATA` under `<ns>:<cls>` key `<key>` via BOF `store` (`mofcomp` compiles a temporary `.mof`, deleted immediately).
+2. A permanent subscription is compiled into `root\subscription` via BOF `cmd=5` (inline base64 MOF, MOF instance aliases `$filter`/`$consumer` resolved by `mofcomp` — zero manual reference-string quoting):
+   - `__EventFilter` — `SELECT * FROM __InstanceModificationEvent WITHIN <interval> WHERE TargetInstance ISA 'Win32_LocalTime'`, `EventNamespace = "root\\cimv2"`.
+   - `CommandLineEventConsumer` — guarded PowerShell that acquires a **named mutex** (`Global\MofPersist_<name>`), checks `Get-Process` for the payload name, and only if it is **not running** extracts `Data` from the CIM class via `Get-CimInstance` to `--drop-path` and runs `Start-Process -WindowStyle Hidden`.
+   - `__FilterToConsumerBinding` — binds the two via `$filter`/`$consumer` references.
+3. Result: the EXE does **not exist on disk at rest**. It is materialized only when needed, and **regenerates from the CIM repository after reboot, process termination or file deletion**.
 
 ## Usage — standalone BOF (any inline-execute loader)
 
-Pack arguments with `tools/pack_args.py`:
+Use `tools/pack_args.py` to build `.bin` argument files:
 
 ```bash
-# Store a local file under key k1:
 python3 tools/pack_args.py --cmd store --key k1 --file ./payload.bin -o args_store.bin
-
-# Read key k1 back (prints MOFMETA / MOFCHUNK / MOFEND lines to BeaconPrintf):
 python3 tools/pack_args.py --cmd read --key k1 -o args_read.bin
-
-# List / clean:
 python3 tools/pack_args.py --cmd list -o args_list.bin
 python3 tools/pack_args.py --cmd clean --clean-all -o args_cleanall.bin
 ```
 
-Run `dist/mofstore.x64.o` entry point `go` with the contents of the `.bin` file (`inline-execute` or an equivalent CoffeeLdr runner).
+Run `dist/mofstore.x64.o` (entry point `go`) with the `.bin` bytes via `inline-execute`, `InlineExecute`, or a standalone CoffeeLdr/COFF runner.
 
-### Wire format
+---
 
-`pack_mof_args` produces the exact `Packer.getbuffer()` layout expected by `go()`:
-`<L inner_len>` followed by:
-`int cmd`, `int flags` (`1` = `F_CLEAN_ALL`), `str ns`, `str cls`, `str key`, `str data_b64`, `str sha256_hex`, `int size_bytes`
-(strings are `<L len+1>` + UTF-8 + NUL).
+## Live verified — hard evidence, not theory
 
-## Live verified (tested on real Windows Server, not just compiled)
+All results below come from real execution on **Windows Server 2025 (x64, build 26100.32230)** with **Windows Defender active**, running as `SYSTEM` (both through a standalone in-memory COFF runner and through a live **Maelstrom C2 session via `InlineExecute` / CoffeeLdr**). No private lab IPs appear here — all checks were performed against real target APIs and cross-checked independently over PowerShell CIM.
 
-Tested on **Windows Server 2025 (build 26100.32230, x64)** with Windows Defender running:
+### 1. Storage & roundtrip integrity
 
 | Test | Channel | Result |
 |---|---|---|
-| Store 6,144 B `os.urandom` binary (NUL bytes) + read back | `coff_runner` (COFF mapped in memory, SYSTEM) | `mofcomp exit code = 0`, **byte-exact match: True**, **SHA-256 match: True** (10 chunks) |
-| Store 96 KB `os.urandom` binary (131,072-char single-line base64 MOF literal) + read back | `coff_runner` | **byte-exact match: True**, **SHA-256 match: True** (146 chunks) |
-| Two different keys in same class with `-class:forceupdate` | `coff_runner` | Both keys present after second store; `list` reports `MOFLISTEND ... 2` |
-| Store 49,152 B (48 KB) random binary via Maelstrom `mofstore.py` | **Live Maelstrom C2 session (`InlineExecute` CoffeeLdr, SYSTEM)** | Task state `done`, `mofcomp exit code = 0`, `list` found key |
-| Read 48 KB via `mofstore read ... --out` on live C2 | **Live Maelstrom C2 session** | 73 `MOFCHUNK` records delivered across 76 `Output` callbacks, reassembled safely by index → **byte-exact match: True**, **SHA-256 match: True** |
-| `mofstore clean <key>` then `mofstore clean --all` | C2 + `coff_runner` | Single clean removes only that key; `--all` removes remaining instances and class |
-| Independent post-cleanup check via PowerShell CIM on target | External verification | `CLASS_PRESENT=False`, `LEFTOVER_MOF_FILES=0` in Temp |
+| 6,144 B `os.urandom` binary (NUL bytes) store + read | In-memory COFF runner (SYSTEM) | `mofcomp exit code = 0`, **byte-exact match: True**, **SHA-256 match: True** (10 chunks) |
+| 96 KB `os.urandom` binary (131,072-char single-line base64 MOF literal) store + read | In-memory COFF runner | **byte-exact match: True**, **SHA-256 match: True** (146 chunks) |
+| Two different keys stored under same class with `-class:forceupdate` | In-memory COFF runner | Both instances coexist; `list` returns `MOFLISTEND ... 2` |
+| 48 KB random binary `store` + `list` + `read --out` through `mofstore.py` | **Live Maelstrom C2 (`InlineExecute` CoffeeLdr, SYSTEM)** | `mofcomp exit code = 0`, 73 `MOFCHUNK` records delivered across 76 `Output` callbacks reassembled by index → **byte-exact match: True**, **SHA-256 match: True** |
+| `clean <key>` and `clean --all` | C2 + COFF runner | Single-key clean leaves other keys untouched; `--all` removes instances and class |
+| Independent post-clean verification | PowerShell CIM on target | `CLASS_PRESENT=False`, `LEFTOVER_MOF_FILES=0` |
 
-Interesting detail observed during testing: `mofcomp.exe` prints `WARNING: File ... does not contain #PRAGMA AUTORECOVER` — that warning is *expected and desirable*. Without `#PRAGMA AUTORECOVER`, deleting the `.mof` does not leave a stale path in WMI's auto-recovery configuration.
+### 2. Inline subscription MOF & self-healing persistence (`downdate persist --method mof`)
+
+| Test | Method | Observed result |
+|---|---|---|
+| Inline `.mof` subscription compile over C2 (`cmd=5` / `mofstore mofcompile`) | `mofcomp` via BOF pipe (no upload, no PowerShell) | `mofcomp exit code = 0`, `__EventFilter`/`CommandLineEventConsumer`/`__FilterToConsumerBinding` = `1/1/1` in `root\subscription`, test consumer fired and wrote its marker (`SUB_OK`), temp `.mof` deleted |
+| Install persistence with a 16 KB GUI-subsystem test EXE | `downdate persist --method mof --file ... --name MofDemoPersist --interval 20` | Stored `16384` B in `CIM_VaultRecord` with SHA-256 `3e68c0e8...`; **EXE not on disk immediately after install** (`ON_DISK_IMMEDIATELY=False`) |
+| First automatic execution by WMI timer trigger | Waited for `Win32_LocalTime` timer event | Process running (`PID=1512`), materialized EXE on disk with `SHA_MATCH=True`, wrote execution marker with its PID |
+| **Self-healing resurrection test** | Killed the running process **and deleted the EXE from disk** (`PROC=False`, `DISK_FILE=False`) | **Within 35 s the EXE regenerated itself from `OBJECTS.DATA` with identical SHA-256 and relaunched** (`PROC_RUNNING=True`, new PID) |
+| **Race-condition / duplicate-spawn stress test** | Named mutex critical section; waited 45 s across multiple 20 s timer ticks | Exactly **`running_procs=1` and `log_entries=1`** — zero duplicate processes |
+| `downdate persist --method mof status` | BOF `SUB_STATUS` + CIM `read` metadata | `filter=PRESENT consumer=PRESENT`, `PRESENT size=16384 bytes sha256=3e68c0e8...` |
+| Full clean (`clean --clean-cls --remove-drop`) | Pure C COM `DeleteInstance` via WQL (`cmd=6`) + `CLEAN` (`cmd=4`) + native `rm` | `filter_left=0 consumer_left=0` |
+| Independent final verification on target | PowerShell CIM + Defender Operational log check | `filter=0 consumer=0 binding=0 class_exists=False temp_mofs=0 drop_exists=False defender_events=0` (zero Windows Defender threat detections across all tests) |
+| `mofstore mofcompile` + `mofstore deletewql` via `mofstore.py` | Live Maelstrom C2 session | Subscription filter created (`exit code = 0`) and precisely removed (`deleted 1 instance(s), 0 failure(s)`) |
+
+An interesting detail printed by `mofcomp.exe` during tests: `WARNING: File ... does not contain #PRAGMA AUTORECOVER`. That warning is **intended and desirable** — omitting `#PRAGMA AUTORECOVER` prevents Windows from recording a deleted temporary `.mof` path in its auto-recovery list, while the compiled classes/instances/subscriptions still live persistently in `OBJECTS.DATA`.
+
+---
 
 ## Blue Team detection & honest limitations
 
-This is a tradecraft experiment / research tool, **not magic invisibility**. Know the trade-offs before using it on an engagement:
+This is offensive research tooling — **powerful tradecraft, not invisibility**. Understanding its telemetry is what separates serious research from script kiddie tooling:
 
-1. **Data is visible to anyone querying WMI.** Custom classes and their instances live in the CIM repository and can be listed with built-in tools:
+1. **Custom classes and instances are queryable by defenders.** Stored keys, sizes and base64 `Data` are readable via standard CIM cmdlets:
    ```powershell
    Get-CimInstance -Namespace root\cimv2 -ClassName CIM_VaultRecord | Select Id, Size, Sha256
    ```
-   Base64 is **encoding, not encryption** — if confidentiality at rest matters, encrypt your file locally *before* running `mofstore store`.
-2. **`store` spawns `mofcomp.exe`.** `mofcomp.exe` is signed by Microsoft and runs hidden (`CREATE_NO_WINDOW`), but it *is* a child process of your implant process for the ~1 second it takes to compile. EDRs watching process lineage (`implant -> mofcomp.exe`) or command lines (`-N:... -class:forceupdate`) can flag it.
-3. **Schema change telemetry.** Creating a new CIM class raises WMI schema-creation events (e.g. `__ClassCreationEvent`). Naming your class something plausible for your environment matters (and avoid overwriting existing `Win32_*` classes — stick to a dedicated custom class name).
-4. **Required privileges.** Creating classes/instances in `root\cimv2` generally requires local administrator / SYSTEM token privileges (or delegated WMI repository permissions on a custom namespace).
-5. **Repository rebuilds.** Because we intentionally omit `#PRAGMA AUTORECOVER` and delete the `.mof` immediately, running a full WMI repository rebuild (`winmgmt /resetrepository`) would discard your stored instances. For reboots and normal service restarts, `OBJECTS.DATA` persists normally.
-6. **Large stores over C2.** The BOF itself handled 131 KB base64 arguments cleanly; over real C2 channels, large argument payloads increase task size and time. For multi-megabyte payloads, prefer splitting across multiple keys (e.g. `blob.part1`, `blob.part2`).
+   Base64 is **encoding, not encryption** — encrypt sensitive payloads locally *before* storing if confidentiality at rest matters.
+2. **Permanent WMI subscriptions are visible in `root\subscription`.** Filters, consumers and bindings created by `mofcompile` can be enumerated with `Get-CimInstance -Namespace root\subscription`. Because we omit `#PRAGMA AUTORECOVER`, subscriptions survive reboots in `OBJECTS.DATA` but would not be re-applied after a full WMI repository rebuild.
+3. **The execution trigger uses PowerShell (by design, and visible to defenders).** While *management* (`store`/`read`/`list`/`status`/`clean`) runs entirely in C COM without PowerShell on the C2 command line, the `CommandLineEventConsumer` template used by `downdate persist --method mof` invokes `powershell -NoProfile ...` to decode CIM `Data` and launch the EXE. Defenders auditing WMI subscription properties can see the exact `CommandLineTemplate` string, and AMSI can inspect PowerShell command lines at execution time (in our live Windows Server 2025 tests it ran cleanly with 0 Defender detections, but signatures evolve).
+4. **`store` and `mofcompile` spawn `mofcomp.exe`.** `mofcomp.exe` is Microsoft-signed and launched hidden with piped stdout, but for ~1 second it is a **child process of your implant**. Process-lineage monitoring (`implant -> mofcomp.exe`) and command-line logging (`-N:... -class:forceupdate`) are real detection surfaces.
+5. **Schema & subscription events.** Creating custom CIM classes triggers `__ClassCreationEvent`; creating subscriptions triggers `__InstanceCreationEvent` in `root\subscription` (and ETW WMI provider telemetry). Names matter — default names (`CIM_VaultRecord`, `WinModHost`) are placeholders for customization on real operations.
+6. **Required privileges.** Creating CIM classes/instances in `root\cimv2` and permanent subscriptions in `root\subscription` generally requires local administrator or SYSTEM privileges (or delegated namespace permissions).
+7. **C2 payload sizes.** The BOF itself handled 131 KB base64 strings cleanly; over C2 channels larger binaries mean larger `InlineExecute` argument buffers and more output chunks. For multi-megabyte payloads, chunk across multiple keys.
 
-### Quick hunt queries for defenders
+### High-signal hunt ideas for defenders
 
-- Look for non-standard CIM classes with string properties named `Data` and `Sha256` plus `uint32 Size` in `root\cimv2` (or unusual namespaces).
-- Monitor process creation for `mofcomp.exe` where the parent process is not a known installer/servicing binary, especially with `-class:forceupdate` and paths in `Temp` matching `ms_rec_*.mof`.
-- Watch for short-lived `.mof` files created and deleted within a second in `%TEMP%` / `C:\Windows\Temp`.
+- Enumerate non-Microsoft CIM classes in `root\cimv2` with properties `Data` (string), `Sha256` (string), `Size` (uint32) and key `Id` (string). Query for classes that have instances and large `Data` fields.
+- Hunt for `__EventFilter` instances with `Query` referencing `Win32_LocalTime` (timer subscriptions) bound via `__FilterToConsumerBinding` to `CommandLineEventConsumer` instances whose `CommandLineTemplate` contains `Get-CimInstance` or `FromBase64String` — that combination is specific to CIM-repository resurrection payloads.
+- Alert on `mofcomp.exe` process creation with a non-servicing parent process, especially command lines containing `-class:forceupdate` and temp paths matching `ms_rec_*.mof` or `ms_sub_*.mof`.
+- Monitor short-lived `.mof` files created and deleted within seconds under `C:\Windows\Temp` or profile Temp directories.
+
+---
 
 ## Credits & references
 
-- Concept inspired by the post-exploitation potential of WMI providers and MOF-driven repository primitives — notably **Steven Flores (SpecterOps), *"A Provider for the MOFia: Distributed Post-Ex Capabilities"*, DEF CON 34 (2026)**:
-  - [DEF CON 34 program](https://media.defcon.org/DEF%20CON%2034/DEF%20CON%2034%20program.pdf)
-  - [DEF CON 34 presentations & media server](https://media.defcon.org/DEF%20CON%2034/DEF%20CON%2034%20presentations/)
+- Research inspiration — post-exploitation platform thinking around WMI providers, MOF compilation and repository-resident capabilities:
+  - **Steven Flores (SpecterOps)** — ***A Provider for the MOFia: Distributed Post-Ex Capabilities***, **DEF CON 34 (2026)**, Friday 11:30, Main Track 4 (program listing, p. schedule). Talk abstract: moving offensive WMI beyond a decade of `Win32_Process` lateral movement toward a full post-exploitation platform built on provider/MOF architecture.
+  - [DEF CON 34 official program (PDF)](https://media.defcon.org/DEF%20CON%2034/DEF%20CON%2034%20program.pdf)
+  - [DEF CON 34 presentations & recordings on media.defcon.org](https://media.defcon.org/DEF%20CON%2034/DEF%20CON%2034%20presentations/)
   - [SpecterOps — A Provider for the MOFia](https://specterops.io/black-hat/)
-- `mofstore-bof` is an independent, minimal implementation focused on compact key/value storage in the CIM repository. It does not bundle or rely on any third-party MOFia toolkit code.
-- Classic background on MOF-based WMI persistence: Matt Graeber's research on WMI persistence via MOF compilation.
+- Classic foundations on MOF-based WMI persistence: Matt Graeber's research on `#PRAGMA AUTORECOVER` and MOF-based WMI persistence, and MITRE ATT&CK **T1546.003 (Event Triggered Execution: Windows Management Instrumentation Event Subscription)**.
+- `mofstore-bof` is an independent, clean-room C BOF implementation. It does not include, wrap or depend on Flores' MOFia toolkit — the credit above is for inspiring the research direction of treating WMI/CIM as a rich post-ex platform rather than just `Win32_Process`.
 
 ## License
 

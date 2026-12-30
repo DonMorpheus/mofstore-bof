@@ -7,12 +7,16 @@ Wire format (identical to Maelstrom's Packer.getbuffer()):
     str -> '<L len+1' + utf8 bytes + b'\\x00'
 
 mofstore.c go() consumes fields in this exact order (8 fields):
-  1. cmd        (int: 1=store, 2=read, 3=list, 4=clean)
+  1. cmd        (int: 1=store, 2=read, 3=list, 4=clean,
+                     5=mofcompile (base64 raw .mof text in data_b64 -> mofcomp into ns),
+                     6=delete-wql (base64 WQL SELECT in data_b64 -> DeleteInstance each row),
+                     7=sub_status (checks filter/consumer named key in root\subscription))
   2. flags      (int: bit0 F_CLEAN_ALL=1 -> clean removes instances AND the CIM class)
-  3. ns         (str: e.g. root\\cimv2)
-  4. cls        (str: CIM class name [A-Za-z_][A-Za-z0-9_]*)
-  5. key        (str: instance Id key)
-  6. data_b64   (str: base64 payload for store, else "")
+  3. ns         (str: e.g. root\\cimv2 or root\\subscription)
+  4. cls        (str: CIM class name [A-Za-z_][A-Za-z0-9_]* for cmd 1..4; may be empty/default for 5..7)
+  5. key        (str: instance Id key (cmd 1/2/4) or subscription name (cmd 7))
+  6. data_b64   (str: base64 payload for store (1), base64 raw .mof for mofcompile (5),
+                     base64 WQL SELECT string for delete-wql (6), else "")
   7. sha        (str: sha256 hex of raw bytes for store, else "")
   8. size_bytes (int: raw byte length for store, else 0)
 """
@@ -21,7 +25,7 @@ import base64
 import hashlib
 import struct
 
-CMD_MAP = {"store": 1, "read": 2, "list": 3, "clean": 4}
+CMD_MAP = {"store": 1, "read": 2, "list": 3, "clean": 4, "mofcompile": 5, "delete-wql": 6}
 
 
 def pack_mof_args(cmd, ns=r"root\cimv2", cls="CIM_VaultRecord", key="", data_b64="", sha="", size_bytes=0, clean_all=False):
@@ -40,7 +44,7 @@ def pack_mof_args(cmd, ns=r"root\cimv2", cls="CIM_VaultRecord", key="", data_b64
 
 def main():
     ap = argparse.ArgumentParser(description="Pack arguments for mofstore.x64.o")
-    ap.add_argument("--cmd", required=True, choices=["store", "read", "list", "clean"])
+    ap.add_argument("--cmd", required=True, choices=["store", "read", "list", "clean", "mofcompile", "delete-wql"])
     ap.add_argument("--ns", default=r"root\cimv2")
     ap.add_argument("--cls", default="CIM_VaultRecord")
     ap.add_argument("--key", default="")
