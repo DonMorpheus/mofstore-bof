@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Argument packer for mofstore BOF (Maelstrom / Cobalt Strike inline-execute / coff_runner).
+r"""Argument packer for mofstore BOF (Maelstrom / Cobalt Strike inline-execute / coff_runner).
 
 Wire format (identical to Maelstrom's Packer.getbuffer()):
   <L total_inner_bytes>  followed by packed fields:
